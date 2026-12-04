@@ -1,0 +1,100 @@
+---
+title: "01 Build the analysis dataset"
+output: html_document
+---
+
+Turns the frozen downloads in `data_raw/` into one row per region per day
+(`data_processed/analysis.rds`). Features use day *d* or earlier; only the
+targets use day *d* + 1.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lubridate)
+library(here)
+source(here("R", "build.R"))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+dir.create(here("data_processed"), showWarnings = FALSE)
+```
+
+## PM2.5: hourly to daily
+
+Hourly readings for five regions. A day's mean is kept only if at least 18 of
+24 hours are present.
+
+```{r pm25}
+pm_long <- build_pm_long(here("data_raw", "pm25"))
+saveRDS(pm_long, here("data_processed", "pm_long.rds"))   # reused in 06_sensitivity
+
+pm_daily <- build_pm_daily(pm_long, min_hours = 18)
+
+pm_daily |>
+  summarise(region_days       = n(),
+            dropped_incomplete = sum(is.na(pm25)),
+            share_dropped      = mean(is.na(pm25)))
+```
+
+## Fire detections: points to daily zone features
+
+VIIRS S-NPP 375 m, nominal and high confidence, vegetation fires only (`type == 0`).
+FIRMS times are UTC and are converted to Singapore time before assigning a day.
+
+```{r fire}
+fire_daily <- build_fire_daily(here("data_raw", "firms", "fire_archive_SV-C2_854993.csv"),
+                               product = "viirs")
+fire_daily |>
+  summarise(across(starts_with("n_"), sum)) |>
+  pivot_longer(everything(), names_to = "zone", values_to = "detections")
+```
+
+## Weather: MSS daily station records
+
+One station per region (S109 Ang Mo Kio stands in for the north, as S100 was
+unavailable).
+
+```{r weather}
+weather_daily <- build_weather_daily(here("data_raw", "mss"))
+saveRDS(weather_daily, here("data_processed", "weather_daily.rds"))
+
+# Share of days with a value, per station-year
+weather_daily |>
+  group_by(station, year = year(date)) |>
+  summarise(across(c(rain, temp_mean, wind_mean), \(x) mean(!is.na(x))), .groups = "drop") |>
+  filter(if_any(c(rain, temp_mean, wind_mean), \(x) x < 0.9))
+```
+
+## Join, add features, set the threshold
+
+The threshold rule was fixed in advance and uses 2017–2023 only.
+
+```{r analysis}
+draft  <- build_analysis(pm_daily, weather_daily, fire_daily, t_high = 37.5)
+T_HIGH <- choose_threshold(draft$pm25_next, draft$year)
+saveRDS(T_HIGH, here("data_processed", "T_HIGH.rds"))
+
+analysis <- build_analysis(pm_daily, weather_daily, fire_daily, t_high = T_HIGH)
+saveRDS(analysis, here("data_processed", "analysis.rds"))
+
+cat("T_HIGH =", T_HIGH, "ug/m3\n")
+cat("Region-days:", nrow(analysis), "| fire features:", length(fire_columns(analysis)), "\n")
+```
+
+## Class balance
+
+```{r balance}
+analysis |>
+  count(year, high_next) |>
+  pivot_wider(names_from = high_next, values_from = n, values_fill = 0)
+```
+
+## Rows lost at each step (for the data section of the report)
+
+```{r rows-lost}
+source(here("R", "models.R"))
+complete_rows <- prep(analysis, fire_columns(analysis))
+
+tibble(step = c("Region-days with a next-day PM2.5 value (2017-2024)",
+                "Complete on all model features"),
+       rows = c(nrow(analysis), nrow(complete_rows))) |>
+  bind_rows(complete_rows |> count(year) |>
+              transmute(step = paste("  of which", year), rows = n))
+```

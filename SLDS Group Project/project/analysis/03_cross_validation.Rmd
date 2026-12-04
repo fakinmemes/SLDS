@@ -1,0 +1,93 @@
+---
+title: "03 Forward-chaining cross-validation (2017-2023)"
+output: html_document
+---
+
+Four folds: train on 2017 to *v*-1, validate on *v*, for *v* = 2020 ... 2023.
+2024 is not touched here.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lubridate)
+library(here)
+source(here("R", "build.R"))
+source(here("R", "models.R"))
+source(here("R", "metrics.R"))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+set.seed(42)
+
+analysis  <- readRDS(here("data_processed", "analysis.rds"))
+fire_vars <- fire_columns(analysis)
+dev       <- prep(analysis, fire_vars) |> filter(year < TEST_YEAR)
+```
+
+## Classification: is tomorrow a high-PM2.5 day?
+
+```{r cv-cls}
+cv_cls <- forward_cv(dev, score_cls, fire_vars)
+saveRDS(cv_cls, here("data_processed", "cv_cls_preds.rds"))
+
+count(cv_cls, fold, truth) |>
+  pivot_wider(names_from = truth, values_from = n, values_fill = 0)
+```
+
+```{r cv-cls-metrics}
+cls_metrics(cv_cls) |> knitr::kable(digits = 3)
+```
+
+With very few high days in the validation years, these metrics rest on one or
+two positives and are not a reliable comparison of models.
+
+## Regression: tomorrow's mean PM2.5 (ug/m3)
+
+```{r cv-reg}
+cv_reg <- forward_cv(dev, score_reg, fire_vars)
+saveRDS(cv_reg, here("data_processed", "cv_reg_preds.rds"))
+
+reg_metrics(cv_reg) |> knitr::kable(digits = 2)
+reg_metrics(cv_reg, fold) |>
+  select(fold, model, MAE) |>
+  pivot_wider(names_from = model, values_from = MAE) |>
+  knitr::kable(digits = 2)
+```
+
+## Uncertainty in the fire gain (block bootstrap over weeks)
+
+```{r bootstrap}
+set.seed(42)
+gains <- bind_rows(
+  boot_mae_gain(cv_reg, "M1", "M2") |> mutate(metric = "MAE reduction (ug/m3)"),
+  boot_mae_gain(cv_reg, "M3", "M4") |> mutate(metric = "MAE reduction (ug/m3)"),
+  if (sum(cv_cls$truth == "high") >= 5) {
+    bind_rows(boot_pr_gain(cv_cls, "M1", "M2"), boot_pr_gain(cv_cls, "M3", "M4")) |>
+      mutate(metric = "PR-AUC gain")
+  }
+)
+saveRDS(gains, here("data_processed", "cv_gains.rds"))
+knitr::kable(gains, digits = 3)
+```
+
+An interval that includes zero means the data do not show a reliable gain
+from fire features.
+
+```{r gain-figure, fig.width = 7, fig.height = 2.5}
+gains |>
+  filter(metric == "MAE reduction (ug/m3)") |>
+  mutate(comparison = recode(comparison, "M2 vs M1" = "Lasso: + fire vs without",
+                             "M4 vs M3" = "Forest: + fire vs without")) |>
+  ggplot(aes(median, comparison)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = lower, xmax = upper)) +
+  labs(x = "MAE reduction from fire features (ug/m3)", y = NULL,
+       caption = "Points: median; bars: 95% block-bootstrap interval. Positive = fire helps.") +
+  theme_report()
+ggsave(here("figures", "fig_fire_gain.png"), width = 7, height = 2.5, dpi = 300)
+```
+
+## Alert cut-offs (fixed here, applied to 2024 later)
+
+```{r cutoffs}
+cutoffs <- alert_cutoffs(cv_cls)
+saveRDS(cutoffs, here("data_processed", "alert_cutoffs.rds"))
+knitr::kable(cutoffs, digits = 4)
+```

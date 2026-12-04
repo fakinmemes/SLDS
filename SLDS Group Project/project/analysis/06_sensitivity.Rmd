@@ -1,0 +1,134 @@
+---
+title: "06 Sensitivity checks and the 2019 haze stress test"
+output: html_document
+params:
+  refresh: false
+---
+
+Each variant changes one choice from the main analysis and reruns the
+2020–2023 cross-validation for both outcomes. Results are cached in
+`data_processed/sens/`; render with `params = list(refresh = TRUE)` after
+changing anything upstream.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lubridate)
+library(here)
+source(here("R", "build.R"))
+source(here("R", "models.R"))
+source(here("R", "metrics.R"))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+set.seed(42)
+
+pm_long       <- readRDS(here("data_processed", "pm_long.rds"))
+weather_daily <- readRDS(here("data_processed", "weather_daily.rds"))
+T_HIGH        <- readRDS(here("data_processed", "T_HIGH.rds"))
+T_ALT         <- if (T_HIGH == 37.5) 25 else 37.5
+
+viirs_path <- here("data_raw", "firms", "fire_archive_SV-C2_854993.csv")
+modis_path <- here("data_raw", "firms", "fire_archive_M-C61_854992.csv")
+
+pm_main   <- build_pm_daily(pm_long, min_hours = 18)
+fire_main <- build_fire_daily(viirs_path, "viirs")
+
+sens_path <- \(name) here("data_processed", "sens", paste0(name, ".rds"))
+```
+
+## Variants
+
+```{r variants}
+variants <- list(
+  main          = \() build_analysis(pm_main, weather_daily, fire_main, T_HIGH),
+  threshold_alt = \() build_analysis(pm_main, weather_daily, fire_main, T_ALT),
+  modis         = \() build_analysis(pm_main, weather_daily,
+                                     build_fire_daily(modis_path, "modis"), T_HIGH),
+  keep_low_conf = \() build_analysis(pm_main, weather_daily,
+                                     build_fire_daily(viirs_path, "viirs", keep_low = TRUE), T_HIGH),
+  single_total  = \() build_analysis(pm_main, weather_daily,
+                                     build_fire_daily(viirs_path, "viirs", zones = FALSE), T_HIGH),
+  min_hours_12  = \() build_analysis(build_pm_daily(pm_long, min_hours = 12),
+                                     weather_daily, fire_main, T_HIGH)
+)
+
+run_variant <- function(analysis) {
+  fire_vars <- fire_columns(analysis)
+  dev <- prep(analysis, fire_vars) |> filter(year < TEST_YEAR)
+  cls <- cls_metrics(forward_cv(dev, score_cls, fire_vars)) |>
+    select(model, n_high, pr_auc, roc_auc)
+  reg <- reg_metrics(forward_cv(dev, score_reg, fire_vars)) |>
+    select(model, n_rows = n, MAE)
+  left_join(cls, reg, by = "model")
+}
+
+sens <- imap_dfr(variants, \(build, name) {
+  cached(sens_path(name), run_variant(build()), refresh = params$refresh) |>
+    mutate(variant = name, .before = 1)
+})
+```
+
+## Fire gain under each variant
+
+Gains are with-fire minus without-fire for PR-AUC, and without minus with for
+MAE, so positive always means fire features helped.
+
+```{r sens-table}
+sens_table <- sens |>
+  filter(model %in% c("M1", "M2", "M3", "M4")) |>
+  select(variant, model, n_high, pr_auc, MAE) |>
+  pivot_wider(names_from = model, values_from = c(pr_auc, MAE)) |>
+  mutate(gain_pr_lasso  = pr_auc_M2 - pr_auc_M1,
+         gain_pr_forest = pr_auc_M4 - pr_auc_M3,
+         gain_mae_lasso  = MAE_M1 - MAE_M2,
+         gain_mae_forest = MAE_M3 - MAE_M4)
+saveRDS(sens_table, here("data_processed", "sensitivity_table.rds"))
+
+sens_table |>
+  select(variant, n_high, starts_with("MAE"), starts_with("gain")) |>
+  knitr::kable(digits = 3)
+```
+
+PR-AUC gains are only meaningful for variants with enough high days in the
+validation years (`n_high`).
+
+## Haze-year stress test: 2019
+
+Train on 2017–2023 except 2019, test on 2019. This breaks time order and is
+reported as a stress test, not as a forecast evaluation. It is the only
+held-out period that contains a severe haze episode.
+
+```{r haze-2019}
+haze <- cached(sens_path("haze_2019"), refresh = params$refresh, {
+  a <- variants$main()
+  fire_vars <- fire_columns(a)
+  d  <- prep(a, fire_vars)
+  tr <- filter(d, year < TEST_YEAR, year != 2019)
+  te <- filter(d, year == 2019)
+  list(cls = score_cls(tr, te, fire_vars),
+       reg = score_reg(tr, te, fire_vars))
+})
+
+cat("High region-days in 2019:", sum(haze$cls$truth == "high"), "\n")
+reg_metrics(haze$reg) |> knitr::kable(digits = 2)
+
+set.seed(42)
+haze_gains <- bind_rows(boot_mae_gain(haze$reg, "M1", "M2"),
+                        boot_mae_gain(haze$reg, "M3", "M4"))
+saveRDS(haze_gains, here("data_processed", "haze_2019_gains.rds"))
+knitr::kable(haze_gains, digits = 3)
+```
+
+```{r haze-plot, fig.width = 9, fig.height = 3.5}
+haze$reg |>
+  filter(between(date, ymd("2019-08-01"), ymd("2019-10-31"))) |>
+  group_by(date) |>
+  summarise(across(c(truth, B1, M3, M4), mean), .groups = "drop") |>
+  pivot_longer(-date, names_to = "series", values_to = "pm25") |>
+  mutate(series = recode(series, truth = "Observed", B1 = "Persistence (B1)",
+                         M3 = "Forest, no fire (M3)", M4 = "Forest + fire (M4)")) |>
+  ggplot(aes(date, pm25, colour = series)) +
+  geom_line() +
+  labs(x = NULL, y = "Next-day PM2.5, island mean (ug/m3)", colour = NULL,
+       title = "2019 haze (stress test, trained without 2019)") +
+  theme_report()
+ggsave(here("figures", "fig_haze_2019.png"), width = 9, height = 3.5, dpi = 300)
+```

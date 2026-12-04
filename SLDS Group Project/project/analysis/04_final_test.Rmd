@@ -1,0 +1,133 @@
+---
+title: "04 Final test on 2024 (run once)"
+output: html_document
+params:
+  run_test: false
+  rerun_reason: ""
+---
+
+Models are refitted on 2017–2023 and scored once on 2024. Nothing is tuned
+after this. Render with `params = list(run_test = TRUE)` to run it.
+
+A rerun is only allowed with a written reason (for example a bug fix), which
+is recorded in `data_processed/test_run_log.txt`.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lubridate)
+library(here)
+source(here("R", "build.R"))
+source(here("R", "models.R"))
+source(here("R", "metrics.R"))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+set.seed(42)
+
+analysis  <- readRDS(here("data_processed", "analysis.rds"))
+T_HIGH    <- readRDS(here("data_processed", "T_HIGH.rds"))
+fire_vars <- fire_columns(analysis)
+d    <- prep(analysis, fire_vars)
+dev  <- filter(d, year < TEST_YEAR)
+test <- filter(d, year == TEST_YEAR)
+
+cls_path <- here("data_processed", "test_cls_preds.rds")
+reg_path <- here("data_processed", "test_reg_preds.rds")
+log_path <- here("data_processed", "test_run_log.txt")
+```
+
+```{r run-test, eval = params$run_test}
+already_run <- file.exists(log_path)
+if (already_run && params$rerun_reason == "") {
+  stop("The final test has already been run. To rerun, set params$rerun_reason.")
+}
+
+test_cls <- score_cls(dev, test, fire_vars)
+test_reg <- score_reg(dev, test, fire_vars)
+saveRDS(test_cls, cls_path)
+saveRDS(test_reg, reg_path)
+
+commit <- suppressWarnings(system2("git", c("rev-parse", "--short", "HEAD"),
+                                   stdout = TRUE, stderr = FALSE))
+if (length(commit) == 0) commit <- "unknown (not a git repository)"
+write_lines(c("----",
+              paste("Final test run:", Sys.time()),
+              paste("Git commit:", commit),
+              paste("Rerun reason:", if (already_run) params$rerun_reason else "first run"),
+              paste("T_HIGH:", T_HIGH),
+              paste("Train rows:", nrow(dev), "| Test rows:", nrow(test)),
+              paste("High days in", TEST_YEAR, ":", sum(test_cls$truth == "high"))),
+            log_path, append = TRUE)
+```
+
+## Results
+
+```{r results, eval = file.exists(cls_path)}
+test_cls <- readRDS(cls_path)
+test_reg <- readRDS(reg_path)
+
+cat("High days in", TEST_YEAR, ":", sum(test_cls$truth == "high"), "\n")
+test_cls |> summarise(max_pm25 = max(pm25_next), p99 = quantile(pm25_next, 0.99))
+```
+
+### Regression: next-day PM2.5 error (ug/m3)
+
+```{r test-reg, eval = file.exists(cls_path)}
+test_metrics_reg <- reg_metrics(test_reg)
+saveRDS(test_metrics_reg, here("data_processed", "test_metrics_reg.rds"))
+knitr::kable(test_metrics_reg, digits = 2)
+
+set.seed(42)
+bind_rows(boot_mae_gain(test_reg, "M1", "M2"),
+          boot_mae_gain(test_reg, "M3", "M4")) |>
+  knitr::kable(digits = 3)
+```
+
+### Classification
+
+If the test year has no high days, ROC-AUC, PR-AUC and recall are undefined;
+only the Brier score and the false-alarm check below are informative.
+
+```{r test-cls, eval = file.exists(cls_path)}
+test_metrics_cls <- cls_metrics(test_cls)
+saveRDS(test_metrics_cls, here("data_processed", "test_metrics_cls.rds"))
+knitr::kable(test_metrics_cls, digits = 4)
+```
+
+### False alarms in 2024
+
+Cut-offs were fixed from the 2020–2023 CV scores (top 5%). In a year with no
+high days, every alert is a false alarm; a useful model should alert well
+below 5% of region-days.
+
+```{r false-alarms, eval = file.exists(cls_path), fig.width = 9, fig.height = 5}
+cutoffs <- readRDS(here("data_processed", "alert_cutoffs.rds"))
+alerts  <- apply_alerts(test_cls, cutoffs)
+
+false_alarms <- alerts |>
+  arrange(model, region, date) |>
+  group_by(model, region) |>
+  mutate(run = consecutive_id(alert)) |>
+  group_by(model, region, run) |>
+  mutate(run_len = if_else(alert, n(), 0L)) |>
+  group_by(model) |>
+  summarise(region_days      = n(),
+            alerts           = sum(alert),
+            false_alarm_rate = mean(alert),
+            alert_dates      = n_distinct(date[alert]),
+            longest_run_days = max(run_len),
+            cv_recall        = first(cv_recall),
+            cv_n_high        = first(cv_n_high),
+            .groups = "drop")
+saveRDS(false_alarms, here("data_processed", "false_alarms_2024.rds"))
+knitr::kable(false_alarms, digits = 3)
+
+alerts |>
+  filter(model %in% c("M1", "M2", "M3", "M4")) |>
+  ggplot(aes(date, score, colour = region)) +
+  geom_line(alpha = 0.5, linewidth = 0.3) +
+  geom_hline(aes(yintercept = cutoff), linetype = "dashed") +
+  facet_wrap(~ model, ncol = 2, scales = "free_y") +
+  labs(x = NULL, y = "Predicted probability of a high-PM2.5 day", colour = NULL,
+       title = "2024 risk scores against alert cut-offs fixed from 2020-2023 CV") +
+  theme_report()
+ggsave(here("figures", "fig_false_alarms_2024.png"), width = 9, height = 5, dpi = 300)
+```

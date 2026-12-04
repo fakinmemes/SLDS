@@ -3,3 +3,10 @@ Git commit: dd0c5de
 T_HIGH: 37.5
 Train rows: 10880 | Test rows: 1632
 High days in 2024: 0
+----
+Final test run: 2026-12-04 15:53:58.115301
+Git commit: 37ec6fc
+Rerun reason: Fixing inconsistent fire-feature set across CV and test, and cleaning up code retest.
+T_HIGH: 37.5
+Train rows: 11178 | Test rows: 1632
+High days in 2024 : 0

@@ -1,0 +1,91 @@
+---
+title: "02 Exploratory analysis (2017-2023 only)"
+output: html_document
+---
+
+EDA uses the training years only, so nothing seen here shapes decisions about
+the 2024 test.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lubridate)
+library(here)
+source(here("R", "build.R"))
+source(here("R", "metrics.R"))
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+dir.create(here("figures"), showWarnings = FALSE)
+
+T_HIGH <- readRDS(here("data_processed", "T_HIGH.rds"))
+train  <- readRDS(here("data_processed", "analysis.rds")) |> filter(year < TEST_YEAR)
+fire_vars <- fire_columns(train)
+```
+
+## PM2.5 over time
+
+```{r timeseries, fig.width = 8, fig.height = 3.5}
+ggplot(train, aes(date, pm25, colour = region)) +
+  geom_line(alpha = 0.6, linewidth = 0.3) +
+  geom_hline(yintercept = T_HIGH, linetype = "dashed") +
+  annotate("text", x = min(train$date), y = T_HIGH, vjust = -0.5, hjust = 0,
+           label = paste0("T_HIGH = ", T_HIGH, " ug/m3"), size = 3) +
+  labs(x = NULL, y = "Daily mean PM2.5 (ug/m3)", colour = NULL) +
+  theme_report()
+ggsave(here("figures", "fig1_timeseries.png"), width = 8, height = 3.5, dpi = 300)
+```
+
+## Class balance by year and region
+
+```{r balance}
+train |>
+  count(year, region, high_next) |>
+  pivot_wider(names_from = high_next, values_from = n, values_fill = 0) |>
+  filter(high > 0)
+```
+
+## Missing values
+
+```{r missing}
+train |>
+  summarise(across(c(pm25, pm25_lag1, rain, temp_mean, wind_mean, wind_max),
+                   \(x) mean(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "share_missing") |>
+  arrange(desc(share_missing))
+```
+
+## Fire activity and next-day PM2.5 at different lags
+
+Correlation between daily fire radiative power in each western/eastern zone
+and island-mean PM2.5 *k* days later.
+
+```{r lagged-correlation, fig.width = 8, fig.height = 3.5}
+daily <- train |>
+  group_by(date) |>
+  summarise(pm25 = mean(pm25, na.rm = TRUE),
+            across(matches("^frp_(w|e)_(near|mid|far)$"), first), .groups = "drop")
+
+lag_cor <- daily |>
+  pivot_longer(-c(date, pm25), names_to = "zone", values_to = "frp") |>
+  group_by(zone) |>
+  reframe(lag = 0:7,
+          r   = map_dbl(0:7, \(k) cor(log1p(frp), lead(pm25, k), use = "complete.obs")))
+
+ggplot(lag_cor, aes(lag, r, colour = zone)) +
+  geom_line() + geom_point() +
+  labs(x = "Lag (days from fire to PM2.5)", y = "Correlation", colour = NULL) +
+  theme_report()
+ggsave(here("figures", "fig2_lagged_correlation.png"), width = 8, height = 3.5, dpi = 300)
+```
+
+## How similar are the five regions?
+
+High correlations mean the regions behave almost as one series, so the
+effective sample size is closer to the number of days than to the number of rows.
+
+```{r region-correlation}
+train |>
+  select(date, region, pm25) |>
+  pivot_wider(names_from = region, values_from = pm25) |>
+  select(-date) |>
+  cor(use = "pairwise.complete.obs") |>
+  round(2)
+```
