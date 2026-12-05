@@ -51,6 +51,17 @@ The final test on 2024 is skipped by default (`RUN_TEST <- FALSE` in
 | NASA FIRMS active fire archive | NASA open data; cite product DOIs | https://firms.modaps.eosdis.nasa.gov/download/ |
 | MSS historical daily records | Public download, weather.gov.sg | https://www.weather.gov.sg/climate-historical-daily |
 
+## Data sources
+
+| Source | Files in `data_raw/` | Licence / terms | Retrieved | Link |
+| --- | --- | --- | --- | --- |
+| NEA Historical PM2.5 (data.gov.sg) | `pm25/pm25_2017.csv` … `pm25_2024.csv` | Singapore Open Data Licence | 23 Nov 2026 | https://data.gov.sg/collections/2216/view |
+| NASA FIRMS archive, VIIRS S-NPP 375 m (SV-C2) | `firms/fire_archive_SV-C2_854993.csv` (request 854993) | NASA open data; cite product DOI | 23 Nov 2026 | https://firms.modaps.eosdis.nasa.gov/download/ |
+| NASA FIRMS archive, MODIS C6.1 (M-C61) | `firms/fire_archive_M-C61_854992.csv` (request 854992) | NASA open data; cite product DOI | 23 Nov 2026 | https://firms.modaps.eosdis.nasa.gov/download/ |
+| MSS historical daily records | `mss/<station>_<yyyymm>.csv` (S24, S44, S109, S116, S111; Dec 2016–Dec 2024) | Public download, weather.gov.sg | 23 Nov 2026 | https://www.weather.gov.sg/climate-historical-daily |
+
+FIRMS request area: 95–120°E, 6°S–8°N, 2017-01-01 to 2024-12-31.
+
 Retrieval dates and FIRMS request IDs: record them in this table before
 submission (FIRMS request files end in `_854992` and `_854993`).
 
